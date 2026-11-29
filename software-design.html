@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software Design and Engineering | Aiden Quinlan</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Enhancement One: Travlr Getaways rebuilt as a layered TypeScript API with roles, secure sessions, and automated tests.">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site"><div class="wrap">
+<p class="crumb"><a href="index.html">Home</a> / Software Design and Engineering</p>
+<h1>Software Design and Engineering</h1>
+<p>Enhancement One: Travlr's API rebuilt as a layered TypeScript service with roles, secure sessions, and automated tests</p>
+</div></header>
+<nav class="top" aria-label="On this page"><div class="wrap">
+<a href="#overview">Overview</a>
+<a href="#findings">Review Findings</a>
+<a href="#code">Before and After</a>
+<a href="#screens">Screenshots</a>
+<a href="#narrative">Narrative</a>
+</div></nav>
+<main id="main"><div class="wrap">
+
+<section id="overview">
+<h2>Overview</h2>
+<p>Travlr Getaways is the full stack travel app I built in CS 465. My <a href="index.html#review">code review</a> found that its API could be crashed by one bad request, let anyone who signed up edit or delete every trip, and only rejected bad logins by accident. For this enhancement I rebuilt the API in strict TypeScript, split into layers where each part has one job, and redesigned how users, roles, and sessions work. The Angular admin app was updated to match.</p>
+<div class="compare">
+<div class="before">
+<div class="label">Original (CS 465)</div>
+<ul>
+<li>JavaScript, with each route handler doing everything itself</li>
+<li>One bad request could crash the server for every user</li>
+<li>Anyone could register and then add, edit, or delete trips</li>
+<li>Login token kept in <code>localStorage</code>, readable by any script</li>
+<li>Passwords hashed with 1,000 PBKDF2 iterations</li>
+<li>No API tests or project documentation</li>
+</ul>
+</div>
+<div class="after">
+<div class="label">Enhanced</div>
+<ul>
+<li>Strict TypeScript in layers: routes, controllers, services, repositories</li>
+<li>Every error handled in one place with a clear status code</li>
+<li>Customer, agent, and admin roles checked on every write</li>
+<li>Session in an HttpOnly, SameSite=Strict cookie scripts can't read</li>
+<li>220,000 iterations, constant-time comparison, upgraded on login</li>
+<li>31 API tests and 27 Angular tests in CI, plus README, API spec, and design records</li>
+</ul>
+</div>
+</div>
+<p class="file">The full source is kept in a private GitHub repository, as approved by my instructor. This page shows the key changes through code excerpts and screenshots.</p>
+</section>
+
+<section id="findings">
+<h2>What the Review Found and How It Was Fixed</h2>
+<p>Each finding from my code review, why it mattered, how this enhancement fixed it, and the checklist item and course outcome it ties to.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Finding</th><th>Why it mattered</th><th>Fix</th><th>Checklist item</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>The update and delete handlers returned an <code>err</code> variable that was never defined</td><td>A request for a trip that didn't exist threw an error nothing caught, which took the whole server down for everyone</td><td>Services throw typed errors like <code>NotFoundError</code>, and one central error handler turns every error into a JSON response with the right status</td><td>Defensive programming</td><td>4</td></tr>
+<tr><td>Registration was open and every write route only checked that a token existed</td><td>Anyone could sign up and immediately edit or delete every trip</td><td>Customer, agent, and admin roles. Sign-up can only create customers, and <code>requireRole</code> guards each write route</td><td>Defensive programming</td><td>5</td></tr>
+<tr><td>The token check called <code>next()</code> outside the verify callback</td><td>Bad tokens were only stopped by a "headers already sent" error, so tidying one line would have let them through</td><td>Rewrote the middleware so every path calls <code>next()</code> exactly once, with tests that send bad and expired tokens</td><td>Loops and branches</td><td>5</td></tr>
+<tr><td>The token lived in <code>localStorage</code>, and trip descriptions rendered as raw HTML</td><td>One injected script in a description could read the token and take over a staff session</td><td>Moved the session to an HttpOnly, SameSite=Strict cookie, sanitized descriptions, and added an origin check and a content security policy</td><td>Defensive programming</td><td>5</td></tr>
+<tr><td>PBKDF2 used 1,000 iterations with a plain <code>===</code> comparison, and login errors said which part was wrong</td><td>Stolen hashes would be fast to crack, timing could leak information, and attackers could tell which emails had accounts</td><td>220,000 iterations (OWASP's current guidance), <code>timingSafeEqual</code>, automatic rehash on login, and one generic login message</td><td>Defensive programming</td><td>5</td></tr>
+<tr><td>Hard-coded URLs and settings, unused packages, and a duplicate provider</td><td>Every change meant hunting through files, and dead code made the app harder to follow</td><td>All settings come from validated environment config, and the leftover code and packages were removed</td><td>Structure, variables</td><td>4</td></tr>
+<tr><td>Login waited a fixed three seconds and never reported a failure</td><td>A failed or slow login left the user with no feedback</td><td>Login now waits for the server's actual answer and shows a clear error message</td><td>Loops and branches</td><td>4</td></tr>
+<tr><td>No API tests or documentation</td><td>Nothing would catch a regression, and nobody else could easily review or contribute</td><td>58 automated tests in GitHub Actions, a README, an OpenAPI spec, design decision records, a feedback log, and a pull request checklist</td><td>Documentation</td><td>1, 2</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section id="code">
+<h2>Before and After</h2>
+
+<h3>1. A missing trip no longer crashes the server</h3>
+<div class="compare">
+<div class="before">
+<div class="label">Before</div>
+<pre><code>const q = await Model
+    .findOneAndUpdate(
+        { 'code' : req.params.tripCode },
+        { code: req.body.code, name: req.body.name, /* ... */ }
+    )
+    .exec();
+
+if(!q)
+{ // Database returned no data
+    return res
+        .status(400)
+        .json(err);
+}</code></pre>
+<p class="file">travlr/app_api/controllers/trips.js, lines 95 to 116</p>
+</div>
+<div class="after">
+<div class="label">After</div>
+<pre><code>async updateTrip(code: string, input: TripUpdateInput): Promise&lt;TripRecord&gt; {
+  const updated = await tripRepository.updateByCode(code, {
+    ...input,
+    description: sanitizeDescription(input.description),
+  });
+  if (!updated) {
+    throw new NotFoundError(`No trip found with code ${code}`);
+  }
+  return updated;
+},</code></pre>
+<p class="file">app_api/src/services/trip.service.ts, lines 34 to 44 (abridged)</p>
+</div>
+</div>
+<p class="why"><code>err</code> was never defined in the original, so the "not found" branch itself threw. Now the service throws a typed error, and the central error handler (<code>app_api/src/middleware/error-handler.ts</code>) answers 404 with a JSON message while the server keeps running.</p>
+
+<h3>2. The token check works on purpose, and writes need the right role</h3>
+<div class="compare">
+<div class="before">
+<div class="label">Before</div>
+<pre><code>jwt.verify(token, process.env.JWT_SECRET, (err, verified) =&gt; {
+    if(err)
+    {
+        return res.sendStatus(401).json('Token Validation Error!');
+    }
+    req.auth = verified;
+});
+next(); // We need to continue or this will hang forever
+
+// ...
+.put(authenticateJWT, tripsController.tripsUpdateTrip)
+.delete(authenticateJWT, tripsController.tripsDeleteTrip);</code></pre>
+<p class="file">travlr/app_api/routes/index.js, lines 41 to 47 and 72 to 73</p>
+</div>
+<div class="after">
+<div class="label">After</div>
+<pre><code>export const authenticate: RequestHandler = (req, _res, next) =&gt; {
+  const token: unknown = req.cookies?.[getConfig().cookieName];
+  if (typeof token !== 'string' || token.length === 0) {
+    next(new UnauthorizedError());
+    return;
+  }
+  try {
+    req.user = verifySessionToken(token);
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ...
+.put(authenticate, requireRole('admin', 'agent'), /* validate */)
+.delete(authenticate, requireRole('admin'), /* validate */);</code></pre>
+<p class="file">app_api/src/middleware/authenticate.ts, lines 11 to 23, and app_api/src/routes/index.ts (abridged)</p>
+</div>
+</div>
+<p class="why">In the original, <code>next()</code> ran no matter what the check found. Bad tokens only failed because <code>sendStatus(401).json(...)</code> tried to send two responses. Now each path calls <code>next()</code> once, and <code>requireRole</code> decides who can change or delete trips.</p>
+
+<h3>3. Sessions live where scripts can't reach them</h3>
+<div class="compare">
+<div class="before">
+<div class="label">Before</div>
+<pre><code>public saveToken(token: string): void {
+  this.storage.setItem('travlr-token', token);
+}</code></pre>
+<p class="file">travlr/app_admin/src/app/services/authentication.service.ts, lines 39 to 41 (storage is <code>localStorage</code>)</p>
+</div>
+<div class="after">
+<div class="label">After</div>
+<pre><code>function cookieOptions(): CookieOptions {
+  const config = getConfig();
+  return { httpOnly: true, secure: config.cookieSecure, sameSite: 'strict', path: '/' };
+}
+
+function startSession(res: Response, user: AuthUser): void {
+  const config = getConfig();
+  res.cookie(config.cookieName, signSessionToken(user), {
+    ...cookieOptions(),
+    maxAge: config.jwtExpiresInSeconds * 1000,
+  });
+}</code></pre>
+<p class="file">app_api/src/controllers/auth.controller.ts, lines 12 to 23</p>
+</div>
+</div>
+<p class="why">My instructor pointed out that cleaning up trip descriptions doesn't fully protect a token in <code>localStorage</code>. The server now sets the session cookie itself, the admin app never sees the token, and a SameSite=Strict cookie plus an origin check block forged requests.</p>
+
+<h3>4. Passwords are much harder to crack</h3>
+<div class="compare">
+<div class="before">
+<div class="label">Before</div>
+<pre><code>this.hash = crypto.pbkdf2Sync(password, this.salt,
+  1000, 64, 'sha512').toString('hex');
+
+// ...
+var hash = crypto.pbkdf2Sync(password,
+  this.salt, 1000, 64, 'sha512').toString('hex');
+return this.hash === hash;</code></pre>
+<p class="file">travlr/app_api/models/user.js, lines 20 to 31</p>
+</div>
+<div class="after">
+<div class="label">After</div>
+<pre><code>export async function verifyPassword(password: string, stored: PasswordHash): Promise&lt;boolean&gt; {
+  const key = await pbkdf2Async(password, stored.salt, stored.iterations, KEY_LENGTH, DIGEST);
+  const expected = Buffer.from(stored.hash, 'hex');
+  return expected.length === key.length &amp;&amp; timingSafeEqual(expected, key);
+}
+
+export function needsRehash(stored: PasswordHash, targetIterations: number): boolean {
+  return stored.iterations &lt; targetIterations;
+}</code></pre>
+<p class="file">app_api/src/auth/password.ts, lines 28 to 37 (abridged)</p>
+</div>
+</div>
+<p class="why">Each hash now uses 220,000 iterations, stores its own count, and compares in constant time. Older hashes still verify and are upgraded the next time that user logs in, which is how the app handled OWASP raising its guidance from 210,000 to 220,000 mid-enhancement.</p>
+</section>
+
+<section id="screens">
+<h2>Screenshots of the Enhanced Admin App</h2>
+<p>The admin app now shows each person only what their role allows, and the API enforces the same rules on its side.</p>
+<div class="shots">
+<figure><img src="assets/img/se-logged-out.jpg" alt="Admin app while logged out, showing a trip card with no edit or delete buttons" width="458" loading="lazy"><figcaption>Logged out: trips are visible, with no editing controls.</figcaption></figure>
+<figure><img src="assets/img/se-agent-view.jpg" alt="Admin app signed in as an agent, showing Add Trip and Edit Trip but no Delete Trip button" width="458" loading="lazy"><figcaption>Agent: can add and edit trips, but not delete them.</figcaption></figure>
+<figure><img src="assets/img/se-admin-view.jpg" alt="Admin app signed in as an admin, showing Add Trip, Edit Trip, and Delete Trip buttons" width="458" loading="lazy"><figcaption>Admin: full access, including Delete.</figcaption></figure>
+</div>
+<figure style="margin-top:16px"><img src="assets/img/se-login-error.jpg" alt="Login page showing the message Invalid email or password after a failed sign-in" width="820" loading="lazy"><figcaption>A failed login now shows one clear, generic message instead of silently doing nothing.</figcaption></figure>
+</section>
+
+<section id="narrative">
+<h2>Enhancement One Narrative</h2>
+<p><a class="button secondary" href="assets/docs/Enhancement-One-Narrative.docx">Download the narrative (Word)</a></p>
+<div class="narrative">
+<h3>Artifact Description</h3>
+<p>Travlr Getaways is a full stack travel booking application that I built in CS 465 Full Stack Development earlier this fall. The application is split into three main parts, a public site where customers can browse trips, a REST API that handles the data, and an Angular admin app where staff members can add, edit, and delete trips, all of which share one MongoDB database. For this first enhancement I specifically focused on the API and the admin app, since that is where my code review found the most serious problems.</p>
+
+<h3>Justification</h3>
+<h4>Why did you select this item?</h4>
+<p>I selected Travlr because it is one of the most complete projects I have built in the Computer Science program at SNHU, and since it is a full software stack, it gave me much more room to show actual software design work. Recording my code review made it clear how much that work was needed. The first example was that a single bad request could crash the entire server, because the code referenced an error variable that was never defined. Another example was that anyone could create an account and then edit or delete any trip on the site. A final example, and the one that surprised me the most, was the login check, which only rejected bad tokens because of an error that happened by accident. It looked like it was working when it really was not, which is exactly the kind of issue the loops and branches section of the checklist is meant to catch.</p>
+<h4>What specific components of the artifact showcase your skills and abilities in software development?</h4>
+<p>The components that I believe best show my skills are the new structure of the API and the tests. Every request now goes through the same checks in the same order, whether that being who the user is, what their role allows them to do, or whether the data they sent is valid, before any of the actual work happens. One part that I particularly am proud of is the tests, since many of them purposely try to break those checks instead of only testing what is supposed to work. That approach came from CS 305 Software Security, where we intentionally hacked our own software to see what would happen.</p>
+<h4>How was the artifact improved?</h4>
+<p>To improve the artifact, I rewrote the API in TypeScript and split it into separate layers so that each part only has one specific job. All input is now checked before it is used, and every error is handled in one place, so a bad request receives a proper error message instead of taking the site down for every user. This addresses the defensive programming and structure sections of the checklist and makes up most of my work for Outcome 4. Security was the other main focus, which relates to Outcome 5. I added customer, agent, and admin roles based on my original class diagram, so creating an account can now only make someone a customer. My instructor pointed out that storing the login token in localStorage was risky since any script on the page can read it, so I moved it into an HttpOnly cookie that scripts cannot access at all. Password hashing went from 1,000 PBKDF2 iterations to 220,000, which is OWASP's current recommendation (OWASP Foundation, n.d.). On the admin side, users now only see the buttons and pages their role allows, and the login page displays a message when a login fails. Lastly, I added 31 API tests and 27 Angular tests, wrote a full README and API documentation, and started a feedback log that keeps track of my instructor's feedback and what I changed because of it.</p>
+
+<h3>Course Outcomes</h3>
+<h4>Did you meet the course outcomes you planned to meet with this enhancement in Module One?</h4>
+<p>In Module One I planned for this enhancement to cover Outcomes 1, 4, and 5. I believe Outcomes 4 and 5 are fully met. Outcome 1 is partially met, since the feedback log, review checklist, and code comments are all in place, but the actual pull request reviews will happen throughout the next two enhancements.</p>
+<h4>Do you have any updates to your outcome-coverage plans?</h4>
+<p>My overall plan stayed the same, but the scope did change slightly. Moving the token into a cookie means the browser now sends it automatically, which creates a new type of risk, so I added a couple of protections that I did not originally plan for. I moved a few smaller changes, such as how prices are stored, to the later enhancements where they fit better.</p>
+
+<h3>Reflection</h3>
+<h4>What did you learn as you were creating it and improving it?</h4>
+<p>The most important thing I learned is that code that works is not always code that is correct. The login check worked the entire time I was in CS 465, and I only found the problem because I specifically looked at why it worked. I learned as well that fixing one security issue can create another one, which is exactly what happened when I moved the token into a cookie.</p>
+<h4>What challenges did you face?</h4>
+<p>The biggest challenge I faced was getting the testing set up. Jest did not work well with the MongoDB driver, so I switched to Node's built-in test runner instead. Moving the token into a cookie meant the admin app could no longer tell who was logged in, so I had to add a way for it to ask the server directly. On top of that, OWASP raised its password recommendation from 210,000 to 220,000 iterations while I was working on this enhancement, but since I had already set up passwords to upgrade themselves the next time a user logs in, it only required changing one number.</p>
+
+<h3>References</h3>
+<div class="refs">
+<p>OWASP Foundation. (n.d.). <em>Password storage cheat sheet</em>. OWASP Cheat Sheet Series. <a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html">https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html</a></p>
+</div>
+</div>
+</section>
+
+<div class="pager">
+<a class="button secondary" href="index.html#review">&larr; Code Review</a>
+<a class="button secondary" href="index.html#enhancements">Next: Algorithms and Data Structures (coming soon) &rarr;</a>
+</div>
+
+</div></main>
+<footer><div class="wrap">Aiden Quinlan | CS 499 Capstone | Southern New Hampshire University</div></footer>
+</body>
+</html>
