@@ -83,6 +83,19 @@ figcaption { font-size: .9rem; color: var(--muted); margin-top: 6px; }
 .narrative h4 { margin: 14px 0 4px; font-size: 1rem; }
 .refs p { padding-left: 2em; text-indent: -2em; overflow-wrap: anywhere; }
 
+.bars { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+.bar-row { display: grid; grid-template-columns: minmax(120px, 230px) 1fr; gap: 12px; align-items: center; margin: 8px 0; }
+.bar-label { font-size: .9rem; }
+.bar-track { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bar { height: 18px; border-radius: 3px; background: var(--accent); min-width: 3px; flex: none; }
+.bar.mine { background: var(--after); }
+.bar.slow { background: #9aa8b4; }
+.bar-value { font-size: .88rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.steps { counter-reset: step; list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.steps li { counter-increment: step; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 10px 48px; position: relative; }
+.steps li::before { content: counter(step); position: absolute; left: 14px; top: 10px; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: #fff; font-size: .85rem; font-weight: 700; display: grid; place-items: center; }
+@media (max-width: 720px) { .bar-row { grid-template-columns: 1fr; gap: 2px; } }
+
 .pager { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 20px; }
 footer { border-top: 1px solid var(--line); padding: 18px 20px; color: var(--muted); font-size: .92rem; }
 

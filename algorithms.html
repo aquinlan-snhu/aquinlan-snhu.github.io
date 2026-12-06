@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Algorithms and Data Structures | Aiden Quinlan</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Enhancement Two: ranked trip search for Travlr Getaways with an inverted index, BM25 scoring, and a bounded min-heap.">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site"><div class="wrap">
+<p class="crumb"><a href="index.html">Home</a> / Algorithms and Data Structures</p>
+<h1>Algorithms and Data Structures</h1>
+<p>Enhancement Two: ranked trip search built from an inverted index, BM25 scoring, and a bounded min-heap</p>
+</div></header>
+<nav class="top" aria-label="On this page"><div class="wrap">
+<a href="#overview">Overview</a>
+<a href="#how">How It Works</a>
+<a href="#complexity">Complexity</a>
+<a href="#benchmark">Benchmark</a>
+<a href="#code">Before and After</a>
+<a href="#testing">Testing</a>
+<a href="#narrative">Narrative</a>
+</div></nav>
+<main id="main"><div class="wrap">
+
+<section id="overview">
+<h2>Overview</h2>
+<p>The original Travlr API had no search at all. Every request for trips returned the whole catalog, so finding one meant scrolling through all of them. For this enhancement I built ranked search from my own data structures instead of a library, so I could choose each one for its job, work out its cost, and measure whether it actually paid off.</p>
+<div class="compare">
+<div class="before">
+<div class="label">Original (CS 465)</div>
+<ul>
+<li>No search. <code>GET /api/trips</code> returned every trip</li>
+<li>Results in storage order, with no sense of relevance</li>
+<li>The only way to "search" would be reading every trip on every request</li>
+</ul>
+</div>
+<div class="after">
+<div class="label">Enhanced</div>
+<ul>
+<li>A search box on the public travel page and a <code>GET /api/trips/search</code> endpoint</li>
+<li>Results ranked by BM25, the standard relevance formula</li>
+<li>An inverted index visits only matching trips, and a min-heap keeps only the best results</li>
+<li>About 2 ms per search at 50,000 trips, compared with about 41 ms for MongoDB's text search</li>
+</ul>
+</div>
+</div>
+<figure style="margin-top:16px"><img src="assets/img/ad-travel-search.jpg" alt="The public Travlr travel page with the word reef typed in a new search box, showing Gale Reef and Dawson's Reef as ranked results" width="1100" loading="lazy"><figcaption>The public travel page with the new search box, showing ranked results for "reef".</figcaption></figure>
+</section>
+
+<section id="how">
+<h2>How a Search Works</h2>
+<ol class="steps">
+<li><strong>Tokenize the query.</strong> HTML is stripped, words are lowercased, and common stop words like "the" are dropped.</li>
+<li><strong>Look up each term in the inverted index,</strong> a hash map from each word to the trips containing it and how often. Only trips that contain a query word are ever touched.</li>
+<li><strong>Score each matching trip with BM25.</strong> Rare words count more than common ones, repeated words add less each time, and long descriptions can't win just by being long (Robertson &amp; Zaragoza, 2009). Words in a trip's name count twice.</li>
+<li><strong>Keep the best k in a bounded min-heap.</strong> The root is the worst result kept, so each new score is compared once and either discarded or swapped in.</li>
+<li><strong>Load those trips from MongoDB</strong> by id, in ranked order. MongoDB stays the source of truth.</li>
+</ol>
+<p class="why">A second map, the forward index, goes from each trip to its words. When a trip is edited or deleted, the forward index says exactly which entries to remove, so the index stays in sync on every write without being rebuilt.</p>
+</section>
+
+<section id="complexity">
+<h2>Complexity and Trade-offs</h2>
+<p>These letters mean the same thing everywhere in the project: this page, the design record, the benchmark write-up, and the code comments.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Symbol</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>N</td><td>Trips in the index</td></tr>
+<tr><td>L</td><td>Average terms per trip after tokenizing (name counted twice, plus resort and description)</td></tr>
+<tr><td>V</td><td>Distinct terms across all trips (the vocabulary)</td></tr>
+<tr><td>T</td><td>Distinct terms in the query</td></tr>
+<tr><td>P</td><td>Postings visited: the total length of the posting lists for the T query terms</td></tr>
+<tr><td>M</td><td>Distinct trips that matched at least one query term (at most P and at most N)</td></tr>
+<tr><td>k</td><td>Results requested (10 by default, up to 50)</td></tr>
+</tbody>
+</table>
+</div>
+<h3>What each operation costs</h3>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Operation</th><th>Custom index</th><th>Linear scan</th></tr></thead>
+<tbody>
+<tr><td>Search</td><td>O(T + P + M log k)</td><td>O(N x L), plus O(M log M) to sort</td></tr>
+<tr><td>Build at startup</td><td>O(N x L), once</td><td>None</td></tr>
+<tr><td>Add or edit one trip</td><td>O(L) for that trip, using the forward index</td><td>None</td></tr>
+<tr><td>Delete one trip</td><td>O(terms in that trip)</td><td>None</td></tr>
+<tr><td>Memory</td><td>O(N x L) for postings and the forward index, plus O(V)</td><td>Only the trips</td></tr>
+</tbody>
+</table>
+</div>
+<h3>Trade-offs I accepted</h3>
+<ul>
+<li><strong>Memory for speed.</strong> At 50,000 trips the index used about 150 MB and took about 0.9 seconds to build at startup.</li>
+<li><strong>No stemming.</strong> MongoDB's text search matches "dives" to "dive" and mine doesn't. I kept the tokenizer simple so the ranking could be tested exactly.</li>
+<li><strong>One server process.</strong> The index lives in memory, so running several API servers would need a shared index. That's out of scope for Travlr.</li>
+<li><strong>Autocomplete left out.</strong> My plan included a trie for autocomplete, but my instructor called it secondary, so I put the time into the core search and its testing.</li>
+</ul>
+</section>
+
+<section id="benchmark">
+<h2>Benchmark Against MongoDB Text Search</h2>
+<p>My instructor asked how I'd measure this against MongoDB's built-in text search, so I wrote a repeatable benchmark. Median time per search at 50,000 trips:</p>
+<div class="bars" role="img" aria-label="Median search time at 50,000 trips: linear scan 285.3 milliseconds, MongoDB text search 41.5, custom index plus loading from MongoDB 2.2, custom index alone 1.9">
+<div class="bar-row"><span class="bar-label">Linear scan</span><span class="bar-track"><span class="bar slow" style="width:75%"></span><span class="bar-value">285.3 ms</span></span></div>
+<div class="bar-row"><span class="bar-label">MongoDB <code>$text</code></span><span class="bar-track"><span class="bar" style="width:10.9%"></span><span class="bar-value">41.5 ms</span></span></div>
+<div class="bar-row"><span class="bar-label">Custom index + load from MongoDB</span><span class="bar-track"><span class="bar mine" style="width:0.58%"></span><span class="bar-value">2.2 ms</span></span></div>
+<div class="bar-row"><span class="bar-label">Custom index only</span><span class="bar-track"><span class="bar mine" style="width:0.5%"></span><span class="bar-value">1.9 ms</span></span></div>
+</div>
+<p class="file">"Custom index + load from MongoDB" is the fair comparison with <code>$text</code>, since both end with full trip documents from the database.</p>
+<h3>All results</h3>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Trips</th><th>Linear scan</th><th>Custom index</th><th>Custom index + load</th><th>MongoDB <code>$text</code></th></tr></thead>
+<tbody>
+<tr><td>1,000</td><td>5.63 ms</td><td>0.043 ms</td><td>0.245 ms</td><td>0.655 ms</td></tr>
+<tr><td>10,000</td><td>59.08 ms</td><td>0.340 ms</td><td>0.619 ms</td><td>7.83 ms</td></tr>
+<tr><td>50,000</td><td>285.30 ms</td><td>1.89 ms</td><td>2.21 ms</td><td>41.48 ms</td></tr>
+</tbody>
+</table>
+</div>
+<p class="file">Median of 200 timed searches per cell (20 fixed queries, 10 passes each, after one warm-up pass), returning the top 10.</p>
+
+<h3>Test conditions</h3>
+<ul>
+<li><strong>Machine:</strong> Apple M5 laptop with 16 GB of memory, macOS, Node v26.8.1, and MongoDB 7.0.39 running locally on the same machine. One run, with nothing else running.</li>
+<li><strong>Data:</strong> catalogs of 1,000, 10,000, and 50,000 trips from a generator with a fixed seed, so every run uses identical data. Each description has 40 to 119 words, with a few very common words and many rare ones, like real text.</li>
+<li><strong>Fair setup:</strong> MongoDB's text index used the same weighting as mine, with names counting twice. Each method got a warm-up pass before timing.</li>
+<li><strong>Memory:</strong> measured as the change in heap use from just before the index was built to just after, with garbage collection forced before each reading. It counts the index itself, not the trips, and it's an estimate.</li>
+</ul>
+<h3>Limits of these numbers</h3>
+<ul>
+<li>The generated catalog has only 445 distinct words, far fewer than real descriptions. Each word shows up in more trips than it would in real data, so the numbers likely make every method look slower than it would be. The relative ranking is the useful result, not the exact milliseconds.</li>
+<li>MongoDB's text search does extra work mine doesn't, like stemming, and its times include the trip to the database and back.</li>
+<li>This was one run on one laptop with no other traffic. A busy server or a remote database would change the absolute times.</li>
+<li>Travlr has three real trips today, where every method answers in under a millisecond. The benchmark shows how each approach scales, not a problem the current site has.</li>
+</ul>
+</section>
+
+<section id="code">
+<h2>Before and After</h2>
+<h3>From "return everything" to ranked search</h3>
+<div class="compare">
+<div class="before">
+<div class="label">Before</div>
+<pre><code>const tripsList = async (req, res) =&gt; {
+    const q = await Model
+        .find({}) // No filter, return all records
+        .exec();
+    // ...
+    return res
+        .status(200)
+        .json(q);
+};</code></pre>
+<p class="file">travlr/app_api/controllers/trips.js, lines 8 to 27 (abridged)</p>
+</div>
+<div class="after">
+<div class="label">After</div>
+<pre><code>search(query: string, k: number): ScoredItem[] {
+  const terms = [...new Set(tokenize(query))];
+  const n = this.forward.size;
+  if (terms.length === 0 || n === 0) {
+    return [];
+  }
+  const averageLength = this.totalLength / n;
+  const scores = new Map&lt;string, number&gt;();
+  for (const term of terms) {
+    const list = this.postings.get(term);
+    if (!list) {
+      continue;
+    }
+    // Rare terms are worth more than common ones (inverse document frequency).
+    const idf = Math.log(1 + (n - list.size + 0.5) / (list.size + 0.5));
+    for (const [id, tf] of list) {
+      const length = this.lengths.get(id) ?? 0;
+      const norm = tf + K1 * (1 - B + (B * length) / averageLength);
+      scores.set(id, (scores.get(id) ?? 0) + (idf * tf * (K1 + 1)) / norm);
+    }
+  }
+  const heap = new TopKHeap(k);
+  for (const [id, score] of scores) {
+    heap.offer({ id, score });
+  }
+  return heap.toSortedArray();
+}</code></pre>
+<p class="file">app_api/src/search/search-index.ts, lines 103 to 131</p>
+</div>
+</div>
+<p class="why">The loop only walks the posting lists for the words in the query, which is the O(T + P) part. Scores build up in a hash map with one entry per matching trip, and the heap then picks the top k of those M trips.</p>
+
+<h3>Keeping only the best k</h3>
+<pre><code>offer(item: ScoredItem): void {
+  if (this.heap.length &lt; this.capacity) {
+    this.heap.push(item);
+    this.siftUp(this.heap.length - 1);
+  } else if (TopKHeap.worse(this.heap[0], item)) {
+    // The new item beats the worst one kept, so it takes the root's place.
+    this.heap[0] = item;
+    this.siftDown(0);
+  }
+}</code></pre>
+<p class="file">app_api/src/search/top-k-heap.ts, lines 31 to 40</p>
+<p class="why">Each offer costs O(log k), so picking the top 10 of thousands of matches never sorts all of them. Ties are broken by id, so the same search always returns the same order.</p>
+</section>
+
+<section id="testing">
+<h2>Testing</h2>
+<p>The hardest part to test was the ranking, since there's no obvious right answer to compare against. So the tests include a slow, by-the-book BM25 that scores every trip directly from the formula, and the fast index has to produce exactly the same ranking and the same scores (to within 0.000000001) on 300 random trips. Other tests check that the heap keeps exactly the right items, that the index stays correct through random edits and deletes without a rebuild, and that the API keeps search in sync with every create, update, and delete.</p>
+<p>Output from running the 15 search tests:</p>
+<pre><code>▶ GET /api/trips/search
+  ✔ returns matching trips ranked best first, with scores
+  ✔ limits the number of results
+  ✔ rejects a missing or oversized query
+  ✔ is not mistaken for a trip code
+▶ keeping the index in sync
+  ✔ finds a trip as soon as it is created
+  ✔ reflects an edit right away
+  ✔ stops returning a trip once it is deleted
+▶ tokenizer
+  ✔ strips HTML, lowercases, and drops stop words and single letters
+▶ TopKHeap
+  ✔ keeps exactly the k best items, in order, for random input
+  ✔ rejects a capacity below 1
+▶ SearchIndex
+  ✔ ranks exactly like BM25 computed by brute force
+  ✔ ranks a rare word above a common one
+  ✔ stays correct after updates and removals, without a rebuild
+  ✔ returns nothing for an empty or stop-word-only query
+▶ linear search baseline
+  ✔ finds the same set of matching trips as the index
+ℹ tests 15
+ℹ pass 15
+ℹ fail 0</code></pre>
+<p class="file">app_api/tests/search-engine.test.ts and app_api/tests/search-api.test.ts</p>
+</section>
+
+<section id="feedback">
+<h2>Feedback and What Changed</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Feedback</th><th>What I changed</th></tr></thead>
+<tbody>
+<tr><td>Benchmark the custom index against MongoDB's built-in text search (Module One plan)</td><td>Wrote a repeatable benchmark comparing a linear scan, the index, and <code>$text</code> at three catalog sizes, with identical weighting</td></tr>
+<tr><td>Explain how the search engine shows algorithmic principles and how it will be measured (3-1 journal)</td><td>Documented the cost of each data structure, tested the ranking against a brute-force BM25, and reported medians and 95th percentiles</td></tr>
+<tr><td>Document the testing conditions behind the 41 ms vs. 2 ms result, how memory was measured, and the limits of synthetic data (4-1 journal and Milestone Three)</td><td>Added the test conditions and limitations above, and a full methodology document in the project</td></tr>
+<tr><td>Define N, L, T, P, and M consistently, and explain the cost of building and maintaining the index (Milestone Three)</td><td>One set of definitions is now used on this page, in the design record, and in the code comments, with costs for search, build, edits, deletes, and memory</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section id="narrative">
+<h2>Enhancement Two Narrative</h2>
+<p><a class="button secondary" href="assets/docs/Enhancement-Two-Narrative.docx">Download the narrative (Word)</a></p>
+<div class="narrative">
+<h3>Artifact Description</h3>
+<p>This is the same artifact from Milestone Two, Travlr Getaways, the travel booking app I built in CS 465 Full Stack Development this fall. It's a MEAN stack app with a public site for customers, a REST API, and an Angular admin app, all running on one MongoDB database. This time I focused on the part that was missing entirely: search.</p>
+
+<h3>Justification</h3>
+<h4>Why did you select this item?</h4>
+<p>Travlr didn't really have an algorithmic core. The API just handed back every trip, so finding one meant scrolling through the whole list. That made search a natural fit for this category, since it was a real problem the site actually had, and doing it well comes down to picking the right data structures. It also builds on the layered API from Milestone Two, so the search code plugged into the service layer without changing how anything else works.</p>
+<h4>What specific components of the artifact showcase your skills and abilities in algorithms and data structure?</h4>
+<p>The search engine itself is the main piece. It uses an inverted index, which is a hash map from each word to the trips that contain it, so a search only looks at trips that actually match instead of reading every one. A forward index maps each trip back to its words, so editing or deleting a trip only touches that trip's entries. Results are ranked with BM25, a standard relevance formula that rewards rare words and doesn't let long descriptions win just by being long (Robertson &amp; Zaragoza, 2009). Then a bounded min-heap keeps only the top results instead of sorting every match.</p>
+<h4>How was the artifact improved?</h4>
+<p>Customers can now search from a box on the public travel page, and there's a new search endpoint in the API. The real difference shows up in the complexity. Scanning every trip costs O(N x L), meaning every trip times the length of its text, on every single search. The index only visits the entries for the words in the query, which is O(T + P), and the heap picks the top k results in O(M log k) instead of O(M log M) for a full sort. Since the index lives in memory, it gets rebuilt from MongoDB when the server starts and updated every time a trip is added, edited, or deleted, so MongoDB stays the source of truth.</p>
+<p>My instructor asked how I'd measure this against MongoDB's text search, so I wrote a benchmark that generates catalogs of 1,000, 10,000, and 50,000 trips from a fixed seed and runs the same 20 searches 10 times each. At 50,000 trips, a simple scan took about 285 ms per search, MongoDB's text search took about 41 ms, and my index took about 2 ms, including loading the results from MongoDB. I also added 15 tests, including one that checks the index's rankings against a slow, brute-force BM25 calculation on random data, which is how I know the fast version is actually right.</p>
+
+<h3>Course Outcomes</h3>
+<h4>Did you meet the course outcomes you planned to meet with this enhancement in Module One?</h4>
+<p>I planned for this enhancement to cover Outcomes 3 and 4, with some support for Outcome 2. Outcome 3 is the main one, and I think it's met through the data structure choices, the complexity analysis, and the trade-offs I measured. Outcome 4 is met through a tested, documented feature that makes the site a lot faster at scale. The benchmark write-up, the README, and a new decision record explaining why I built my own index help with Outcome 2. I'm also doing this enhancement as a pull request in my private GitHub repository, which keeps adding to Outcome 1.</p>
+<h4>Do you have any updates to your outcome-coverage plans?</h4>
+<p>The plan mostly held up. I left out autocomplete for now, since my instructor said it was secondary, and kept the core search and its testing as the priority. A couple of smaller fixes from my code review, like how single trips get looked up, moved to later work since search didn't need them.</p>
+
+<h3>Reflection</h3>
+<h4>What did you learn as you were creating it and improving it?</h4>
+<p>Seeing big O play out in real numbers was the biggest thing for me. I knew O(N x L) was worse than O(T + P) on paper, but watching the scan go from about 6 ms to 285 ms while the index barely moved is what really made it click. I also learned that faster isn't free. The index used about 150 MB of memory at 50,000 trips, and MongoDB's text search handles things mine doesn't, like matching "dives" to "dive." Knowing those trade-offs matters just as much as the speed.</p>
+<h4>What challenges did you face?</h4>
+<p>Testing the ranking was harder than testing the rest of the API, since there's no obvious right answer to compare against. Writing a slow, by-the-book version of BM25 to check against fixed that. Keeping the index in sync with the database on every write took some care too. And with only four real trips, any benchmark would've been meaningless, so I built a generator that makes realistic catalogs from a fixed seed, so the results can be repeated.</p>
+
+<h3>References</h3>
+<div class="refs">
+<p>Robertson, S., &amp; Zaragoza, H. (2009). The probabilistic relevance framework: BM25 and beyond. <em>Foundations and Trends in Information Retrieval, 3</em>(4), 333-389. <a href="https://doi.org/10.1561/1500000019">https://doi.org/10.1561/1500000019</a></p>
+</div>
+</div>
+</section>
+
+<div class="pager">
+<a class="button secondary" href="software-design.html">&larr; Software Design and Engineering</a>
+<a class="button secondary" href="index.html#enhancements">Next: Databases (coming soon) &rarr;</a>
+</div>
+
+</div></main>
+<footer><div class="wrap">Aiden Quinlan | CS 499 Capstone | Southern New Hampshire University</div></footer>
+</body>
+</html>
