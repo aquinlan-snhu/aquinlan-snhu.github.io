@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Databases | Aiden Quinlan</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Enhancement Three: transactional bookings that can't oversell, exact Decimal128 prices, database-level validation, and reversible migrations for Travlr Getaways.">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site"><div class="wrap">
+<p class="crumb"><a href="index.html">Home</a> / Databases</p>
+<h1>Databases</h1>
+<p>Enhancement Three: bookings that can't oversell, exact prices, and rules the database enforces on its own</p>
+</div></header>
+<nav class="top" aria-label="On this page"><div class="wrap">
+<a href="#overview">Overview</a>
+<a href="#design">Design</a>
+<a href="#code">Before and After</a>
+<a href="#results">Test Results</a>
+<a href="#feedback">Feedback</a>
+<a href="#narrative">Narrative</a>
+</div></nav>
+<main id="main"><div class="wrap">
+
+<section id="overview">
+<h2>Overview</h2>
+<p>Travlr was called a travel booking site, but it couldn't take a booking. The database only held trips and users, prices were saved as text, and nothing stopped two trips from sharing a code. For this enhancement I made the database the part of the app you can trust most: it takes bookings safely when many people book at once, keeps prices exact, and refuses bad data even when something skips the app.</p>
+<div class="compare">
+<div class="before">
+<div class="label">Original (CS 465)</div>
+<ul>
+<li>Only trips and users. No departures, seats, or bookings</li>
+<li>Prices stored as text, like <code>"799.00"</code></li>
+<li>Trip codes not unique, so one lookup could match two trips</li>
+<li>All rules lived in the app. Anything writing to MongoDB directly could save anything</li>
+<li>No way to change the schema of an existing database safely</li>
+</ul>
+</div>
+<div class="after">
+<div class="label">Enhanced</div>
+<ul>
+<li>Departures with seat limits, and bookings saved in a MongoDB transaction</li>
+<li>Prices stored as <code>Decimal128</code> and multiplied in whole cents, so totals are exact</li>
+<li>Unique trip codes and <code>$jsonSchema</code> validators enforced by MongoDB itself</li>
+<li>Four versioned migrations that apply and roll back one step at a time</li>
+<li>An admin revenue and occupancy report built with an aggregation pipeline, backed by indexes</li>
+<li>A least-privilege database account for the app</li>
+</ul>
+</div>
+</div>
+</section>
+
+<section id="design">
+<h2>How a Booking Stays Correct</h2>
+<ol class="steps">
+<li><strong>Reserve the seats with one conditional update.</strong> MongoDB adds the seats only if <code>seatsBooked + seats</code> still fits within <code>capacity</code>, checked and changed in a single step. Two people can't both take the last seat.</li>
+<li><strong>Read the trip's current price</strong> inside the same transaction, so the booking uses the price at that moment.</li>
+<li><strong>Save the booking with an exact total,</strong> worked out in whole cents. Three seats at $799.00 is exactly $2,397.00.</li>
+<li><strong>Commit both writes together, or neither.</strong> The seat count and the booking are in one transaction, so there's never a reserved seat without a booking (MongoDB, Inc., n.d.).</li>
+<li><strong>The database checks again.</strong> Validators reject an oversold departure, a text price, or a booking with missing fields, even from a script that never touches the API.</li>
+</ol>
+<h3>Trade-offs I accepted</h3>
+<ul>
+<li><strong>Transactions need a replica set.</strong> MongoDB only allows them on a replica set, so tests start one in memory and <code>npm run db:replset</code> starts one locally. On a single standalone server, booking answers with a clear 503 message instead of saving without a transaction.</li>
+<li><strong>Two layers of checks.</strong> The conditional update alone already prevents overselling. I kept the transaction too, because without it a crash between the two writes could leave a seat taken with no booking.</li>
+<li><strong>Only indexes the main queries use.</strong> Each index costs write time and space, so there are exactly three for bookings and departures, and the tests confirm with <code>explain()</code> that each one is used.</li>
+<li><strong>Report as an API, not a dashboard.</strong> My instructor called dashboard features secondary, so the report is an admin-only endpoint.</li>
+</ul>
+</section>
+
+<section id="code">
+<h2>Before and After</h2>
+<h3>Prices and trip codes</h3>
+<div class="compare">
+<div class="before">
+<div class="label">Before</div>
+<pre><code>const tripSchema = new mongoose.Schema({
+    code: { type: String, required: true, index: true },
+    name: { type: String, required: true, index: true },
+    // ...
+    perPerson: { type: String, required: true },
+    // ...
+});</code></pre>
+<p class="file">travlr/app_api/models/travlr.js, lines 4 to 13 (abridged)</p>
+</div>
+<div class="after">
+<div class="label">After</div>
+<pre><code>// Unique, so updates, deletes, and bookings can't hit the wrong trip.
+code: { type: String, required: true, unique: true, trim: true },
+// ...
+perPerson: { type: Schema.Types.Decimal128, required: true },</code></pre>
+<p class="file">app_api/src/models/trip.model.ts, lines 17 to 23 (abridged)</p>
+<pre><code>/** price x quantity, calculated exactly in cents. */
+export function multiply(price: Types.Decimal128, quantity: number): Types.Decimal128 {
+  if (!Number.isInteger(quantity) || quantity &lt; 0) {
+    throw new Error('Quantity must be a whole number');
+  }
+  return Types.Decimal128.fromString(formatCents(toCents(price.toString()) * BigInt(quantity)));
+}</code></pre>
+<p class="file">app_api/src/money/money.ts, lines 38 to 44</p>
+</div>
+</div>
+
+<h3>Reserving seats without overselling</h3>
+<pre><code>reserveSeats(id: string, seats: number, session: ClientSession): Promise&lt;DepartureRecord | null&gt; {
+  return DepartureModel.findOneAndUpdate(
+    { _id: id, $expr: { $lte: [{ $add: ['$seatsBooked', seats] }, '$capacity'] } },
+    { $inc: { seatsBooked: seats } },
+    { session, returnDocument: 'after' },
+  )
+    .lean&lt;DepartureRecord&gt;()
+    .exec();
+},</code></pre>
+<p class="file">app_api/src/repositories/departure.repository.ts, lines 30 to 38</p>
+<p class="why">The check and the change happen in one operation on the server. If there isn't room, nothing matches, nothing changes, and the booking service answers 409.</p>
+
+<h3>The database's own rule against overselling</h3>
+<pre><code>export const departureValidator = {
+  $and: [
+    {
+      $jsonSchema: {
+        bsonType: 'object',
+        required: ['tripCode', 'startDate', 'capacity', 'seatsBooked'],
+        // ...
+      },
+    },
+    // The database itself refuses any write that would oversell a departure.
+    { $expr: { $lte: ['$seatsBooked', '$capacity'] } },
+  ],
+};</code></pre>
+<p class="file">app_api/src/db/migrations/validators.ts, lines 28 to 45 (abridged)</p>
+</section>
+
+<section id="results">
+<h2>Test Results</h2>
+<p>My instructor asked for the actual results behind the claims, so I wrote a script, <code>npm run db:evidence</code>, that runs each check against a real MongoDB 7.0 replica set (in memory, like the tests) and records what happened. Everything below is copied from that run on December 6, 2026.</p>
+
+<h3>1. Migrations roll forward and back</h3>
+<p>Starting from the original seed data with prices as text, all four migrations were applied, all four reverted, then applied again. Each trip's stored price after each step:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Step</th><th>CLAR210611</th><th>DAWR210315</th><th>GALR210214</th><th>Trip validator</th><th>Code index</th></tr></thead>
+<tbody>
+<tr><td>Original data</td><td>text 1399.00</td><td>text 1199.00</td><td>text 799.00</td><td>Off</td><td>Missing</td></tr>
+<tr><td>Up (4 applied)</td><td>Decimal128 1399.00</td><td>Decimal128 1199.00</td><td>Decimal128 799.00</td><td>On</td><td>Unique</td></tr>
+<tr><td>Down (4 reverted)</td><td>text 1399.00</td><td>text 1199.00</td><td>text 799.00</td><td>Off</td><td>Not unique</td></tr>
+<tr><td>Up again (4 applied)</td><td>Decimal128 1399.00</td><td>Decimal128 1199.00</td><td>Decimal128 799.00</td><td>On</td><td>Unique</td></tr>
+</tbody>
+</table>
+</div>
+<p class="why">Then a second trip with the code GALR210214 was added and the migrations were run again. Migration 002 stopped instead of deleting anything:</p>
+<pre><code>Error: Duplicate trip codes must be fixed first: GALR210214
+
+[x] 001-trip-prices-to-decimal  Store trip prices as Decimal128 instead of text
+[ ] 002-unique-trip-codes  Make trip codes unique
+[ ] 003-booking-collections  Create departures and bookings with database-level validation
+[ ] 004-trip-validator  Validate trips in the database itself</code></pre>
+<p class="file">After the duplicate was removed: Applied: 002-unique-trip-codes, 003-booking-collections, 004-trip-validator</p>
+
+<h3>2. MongoDB rejects bad writes on its own</h3>
+<p>Each write went straight to MongoDB with the driver, skipping the app. Code 121 means the document failed validation, and 11000 means a duplicate key.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Write</th><th>Result</th><th>What MongoDB reported</th></tr></thead>
+<tbody>
+<tr><td>Trip with its price as text ("10.00")</td><td>Rejected, 121</td><td><code>perPerson</code>: bsonType decimal, "type did not match"</td></tr>
+<tr><td>Second trip with code GALR210214</td><td>Rejected, 11000</td><td>Duplicate key <code>{ code: "GALR210214" }</code></td></tr>
+<tr><td>Departure with 6 seats booked out of 5</td><td>Rejected, 121</td><td><code>$lte: ["$seatsBooked", "$capacity"]</code>, "expression did not match"</td></tr>
+<tr><td>Booking with no price</td><td>Rejected, 121</td><td>Missing properties <code>total</code> and <code>unitPrice</code></td></tr>
+<tr><td>Booking for 0 seats</td><td>Rejected, 121</td><td><code>seats</code>: minimum 1, "comparison failed"</td></tr>
+<tr><td>Adding a seat to a full departure with <code>$inc</code></td><td>Rejected, 121</td><td><code>$lte: ["$seatsBooked", "$capacity"]</code>, "expression did not match"</td></tr>
+<tr><td>Valid trip with a Decimal128 price (control)</td><td>Accepted</td><td></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>3. Concurrent bookings never oversell</h3>
+<p>Each round created a departure with 10 seats, then sent 25 one-seat bookings at the same moment through the real booking service and its transaction.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Round</th><th>Booked</th><th>Refused (no seats left)</th><th>Other errors</th><th>seatsBooked</th><th>Bookings saved</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>10</td><td>15</td><td>0</td><td>10</td><td>10</td></tr>
+<tr><td>2</td><td>10</td><td>15</td><td>0</td><td>10</td><td>10</td></tr>
+<tr><td>3</td><td>10</td><td>15</td><td>0</td><td>10</td><td>10</td></tr>
+<tr><td>4</td><td>10</td><td>15</td><td>0</td><td>10</td><td>10</td></tr>
+<tr><td>5</td><td>10</td><td>15</td><td>0</td><td>10</td><td>10</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>4. Query plans</h3>
+<p>The bookings collection was filled to 20,050 bookings from 200 customers. Each main query ran with <code>explain("executionStats")</code>, then again forced into a full collection scan for comparison.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Query</th><th>Plan</th><th>Returned</th><th>Index keys read</th><th>Documents read</th></tr></thead>
+<tbody>
+<tr><td>A customer's bookings, newest first</td><td>IXSCAN <code>userId_1_createdAt_-1</code></td><td>100</td><td>100</td><td>100</td></tr>
+<tr><td>Same, forced collection scan</td><td>COLLSCAN</td><td>100</td><td>0</td><td>20,050</td></tr>
+<tr><td>Upcoming departures for one trip</td><td>IXSCAN <code>tripCode_1_startDate_1</code></td><td>6</td><td>6</td><td>6</td></tr>
+<tr><td>Same, forced collection scan</td><td>COLLSCAN</td><td>6</td><td>0</td><td>35</td></tr>
+<tr><td>Revenue report <code>$match</code>, Q4 2026</td><td>IXSCAN <code>status_1_createdAt_1</code></td><td>4,538</td><td>4,538</td><td>4,538</td></tr>
+<tr><td>Same, forced collection scan</td><td>COLLSCAN</td><td>4,538</td><td>0</td><td>20,050</td></tr>
+</tbody>
+</table>
+</div>
+<p class="why">With the indexes, every query reads only the documents it returns. Without them, a customer looking at their 100 bookings would make MongoDB read all 20,050. The full revenue report for that quarter came out to exact totals, like 1,495 bookings for Claire's Reef at $1,399.00 summing to exactly $2,091,505.00.</p>
+
+<h3>The automated tests</h3>
+<p>The same behavior is checked by the automated tests on every push. Output from the 22 database, booking, and money tests (68 API tests in total, all passing):</p>
+<pre><code>▶ departures
+  ✔ lets agents add a departure and lists it publicly with seats left
+  ✔ refuses customers, unknown trips, and a second departure on the same date
+▶ booking
+  ✔ reserves seats and saves the price and total exactly
+  ✔ keeps the price a booking was made at, even after the trip price changes
+  ✔ refuses a booking that would oversell the departure
+  ✔ never oversells when many people book the last seats at the same time
+  ✔ validates input and requires a login
+  ✔ only shows a customer their own bookings
+  ✔ does not let a trip with departures be deleted
+▶ booking report
+  ✔ totals revenue and occupancy per trip for admins only
+▶ migrations
+  ✔ convert text prices to Decimal128 and back again
+  ✔ refuse to add the unique index while duplicate codes exist, and name them
+▶ database-level rules
+  ✔ reject a duplicate trip code
+  ✔ reject a text price, written directly to MongoDB without the app
+  ✔ reject a departure that is oversold
+  ✔ reject a booking missing its price
+▶ indexes
+  ✔ serve the main booking, departure, and report queries
+▶ least privilege
+  ✔ gives the app user readWrite on its own database and nothing else
+▶ money
+  ✔ converts amounts to exact cents and back
+  ✔ rejects amounts that are not plain positive numbers
+  ✔ multiplies exactly where floating point would drift
+  ✔ normalizes stored decimals to two places
+ℹ tests 22
+ℹ pass 22
+ℹ fail 0</code></pre>
+<p class="file">app_api/tests/database.test.ts, app_api/tests/bookings.test.ts, and app_api/tests/money.test.ts</p>
+</section>
+
+<section id="feedback">
+<h2>Feedback and What Changed</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Feedback</th><th>What I changed</th></tr></thead>
+<tbody>
+<tr><td>Clarify how transactional bookings address data integrity and price accuracy (3-1 journal)</td><td>Rules are checked twice, in the transaction and by MongoDB validators, and each booking stores the exact price it was made at</td></tr>
+<tr><td>Document how the replica set supports transactional testing (Milestone Three)</td><td>Tests start an in-memory replica set and apply the migrations, <code>npm run db:replset</code> starts one locally, and the README explains why it's needed</td></tr>
+<tr><td>Dashboard features are secondary (Module One plan)</td><td>Kept the report as an admin-only API endpoint and spent the time on integrity and testing</td></tr>
+<tr><td>Include actual results for migration rollback, validation failures, transaction behavior, and query plans (Milestone Four)</td><td>Added <code>npm run db:evidence</code>, which records all four from a real run. The results are in the Test Results section above</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section id="narrative">
+<h2>Enhancement Three Narrative</h2>
+<p><a class="button secondary" href="assets/docs/Enhancement-Three-Narrative.docx">Download the narrative (Word)</a></p>
+<div class="narrative">
+<h3>Artifact Description</h3>
+<p>This is the same artifact from my last two milestones, Travlr Getaways, the travel booking app I built in CS-465 Full Stack Development this fall. It's a MEAN stack app with a public site for customers, a REST API, and an Angular admin app, all sharing one MongoDB database. This time I focused on the database itself, which was the part of the app that had changed the least since CS-465.</p>
+
+<h3>Justification</h3>
+<h4>Why did you select this item?</h4>
+<p>Funny enough, Travlr was called a travel booking site, but it couldn't actually take a booking. The database only held trips and users, prices were saved as text, and trip codes weren't unique, so looking up one trip could return two. Fixing that meant real database work, like adding new collections, picking the right data types, and keeping the data correct when a lot of people use the site at once. That made it a good fit for this category, and it builds right on the layered API from Milestone Two, so the booking code went into its own services and repositories without changing how anything else works.</p>
+<h4>What specific components of the artifact showcase your skills and abilities in software development?</h4>
+<p>The booking flow is the main piece. Seats are reserved with one conditional update that only goes through if there's still room, so two people can never grab the same last seat. That update and saving the booking happen inside one MongoDB transaction, so they both save or neither does, and there's never a reserved seat without a booking to go with it (MongoDB, Inc., n.d.). Prices are stored as Decimal128 and multiplied in whole cents instead of regular JavaScript numbers, which can't hold most cent amounts exactly. I also wrote versioned migrations that can move the database forward or back one step, validators that make MongoDB itself reject bad data, and an aggregation pipeline that totals revenue and how full each trip is for admins.</p>
+<h4>How was the artifact improved?</h4>
+<p>The app can now actually take bookings. Each trip has dated departures with a set number of seats, customers can book seats and see their own bookings, agents can add departures, and admins get a revenue and occupancy report. My instructor asked me to explain how this handles data integrity and accurate prices, so here's how. For data integrity, the same rules are checked twice. The API checks them inside the transaction, and the database checks them again with $jsonSchema validators, so even a script writing straight to MongoDB can't oversell a departure, save a price as text, or reuse a trip code. For prices, every booking saves the trip's price from the moment it was made, so changing a price later doesn't change what anyone already paid, and totals come out exact, like 3 seats at $799.00 being exactly $2,397.00.</p>
+<p>My instructor also asked how the replica set supports the transaction testing. MongoDB only allows transactions on a replica set, and my local setup is a single standalone server. Instead of making everyone reconfigure their database, each test file starts its own small replica set in memory and runs the migrations on it, so the tests run on the same kind of setup a real deployment would use, and CI doesn't need a database at all. The main test fires 25 bookings at once at a departure with 10 seats and checks that exactly 10 go through and the seat count matches the bookings. I also added a script that starts a one-node replica set locally, and if the app is connected to a standalone server, it answers with a clear message instead of saving a booking without a transaction. Overall, the test suite went from 46 to 68 tests.</p>
+
+<h3>Course Outcomes</h3>
+<h4>Did you meet the course outcomes you planned to meet with this enhancement in Module One?</h4>
+<p>I planned for this enhancement to cover Outcomes 3, 4, and 5. Outcome 3 is met through the concurrency design and the trade-offs behind it, like keeping transactions even though the conditional update alone already stops overselling, and only adding indexes my main queries actually use, which the tests confirm with explain(). Outcome 4 is met by using standard MongoDB tools, like transactions, aggregation pipelines, and migrations, to add the feature the site was always supposed to have. For Outcome 5, the database now validates data on its own, customers can only see their own bookings, the report is admin only, and the app can run as a database user that can only read and write its own data. The README, a new decision record, and the updated API docs help with Outcome 2, and this enhancement is a pull request in my private GitHub repository like the last two, which keeps adding to Outcome 1.</p>
+<h4>Do you have any updates to your outcome-coverage plans?</h4>
+<p>The plan mostly held up. The one change is the reporting dashboard. My instructor said dashboard features were secondary, so the report is an admin-only API endpoint for now instead of an Angular page. A customer booking page was already out of scope in my plan, so bookings go through the API too. Based on my instructor's feedback, I'm also going back to my Enhancement Two benchmark write-up to add the testing conditions and how memory was measured.</p>
+
+<h3>Reflection</h3>
+<h4>What did you learn as you were creating it and improving it?</h4>
+<p>The biggest thing I learned is that some bugs stay invisible until two things happen at the same time. My first idea was to check if there were enough seats and then save the booking, and that works perfectly with one user. With two users booking the last seat at once, both checks pass and the trip gets oversold. Moving the check into the update itself fixed it, and the concurrency test is what proved it. I also learned money is a lot harder than it looks. I knew floating point wasn't exact, but seeing 0.1 times 3 come out as 0.30000000000000004 really made it click why prices can't be regular numbers.</p>
+<h4>What challenges did you face?</h4>
+<p>Transactions needing a replica set was the biggest challenge, since my local MongoDB is a single server and my tests had been running against it. Moving the tests onto an in-memory replica set fixed that and made them easier for anyone to run. Switching prices from text to Decimal128 also broke a few things I didn't expect, like an old test that expected a price of 1399 that now comes back as 1399.00, and my search benchmark, which built trips with text prices. The migration that makes trip codes unique had to be careful with existing data too, so if it finds duplicate codes, it stops and lists them instead of deleting anything.</p>
+
+<h3>References</h3>
+<div class="refs">
+<p>MongoDB, Inc. (n.d.). <em>Transactions</em>. MongoDB Manual. Retrieved November 29, 2026, from <a href="https://www.mongodb.com/docs/manual/core/transactions/">https://www.mongodb.com/docs/manual/core/transactions/</a></p>
+</div>
+</div>
+</section>
+
+<div class="pager">
+<a class="button secondary" href="algorithms.html">&larr; Algorithms and Data Structures</a>
+<a class="button secondary" href="index.html">Back to Home &rarr;</a>
+</div>
+
+</div></main>
+<footer><div class="wrap">Aiden Quinlan | CS 499 Capstone | Southern New Hampshire University</div></footer>
+</body>
+</html>
